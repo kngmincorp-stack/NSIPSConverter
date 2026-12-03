@@ -986,17 +986,26 @@ class App:
             pass
 
 
+# この版より前は、スタートアップ登録も更新後の再起動も「引数なし」だった
+# （v1.2.0 から登録は --autostart、v1.2.1 から更新後の再起動に引数を付ける）
+LEGACY_PLAIN_LAUNCH_BEFORE = "1.2.0"
+
+
 def start_hidden(autostart, relaunch, last_seen_version):
     """(ウィンドウを出さずに起動するか, 更新直後の初回起動か)。
     ・--autostart: 非表示（従来どおり）
     ・--relaunch（v1.2.0 以降の更新後）: 旧版が付けた --autostart に従う
       （画面を開いて更新したなら表示のまま）
-    ・引数なし: 更新直後の初回起動なら非表示。v1.1.0 以前の更新処理は引数なしで起動する。
-      設定の last_seen_version（v1.0.0 から起動のたびに記録）が今の版と違えば更新直後。
-      記録が無い（新規インストール）は表示。"""
+    ・引数なし: v1.1.0 以前からの更新直後の初回起動なら非表示。設定の last_seen_version
+      （v1.0.0 から起動のたびに記録）が今の版と違えば更新直後。
+      v1.1.0 以前は PC 起動時の登録も引数なしなので、更新後最初の PC 起動で画面が出ていた。
+      v1.2.0 からの更新で引数なしの起動は手動（v1.2.0 の登録は --autostart 付き、かつ
+      v1.2.0 の更新処理は新版を起動しない）なので表示する。記録が無い（新規）も表示。"""
     after_update = update_launch.launched_after_update(
         last_seen_version, APP_VERSION, has_settings=False)
-    return bool(autostart or (after_update and not relaunch)), after_update
+    legacy = bool(after_update and compare_versions(
+        (last_seen_version or "").strip(), LEGACY_PLAIN_LAUNCH_BEFORE) < 0)
+    return bool(autostart or (legacy and not relaunch)), after_update
 
 
 def main():

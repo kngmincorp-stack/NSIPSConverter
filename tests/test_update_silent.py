@@ -17,7 +17,9 @@ import nsips_converter as nc  # noqa: E402
 @pytest.mark.parametrize("autostart, relaunch, last, expected", [
     (False, False, "1.1.0", (True, True)),      # v1.1.0 の更新処理（引数なし）→ 隠す
     (False, False, "1.0.0", (True, True)),
-    (False, False, "1.2.0", (True, True)),      # 旧 bat で何らかの理由で引数なし
+    (False, False, "1.2.0", (False, True)),     # v1.2.0 からの更新後の引数なし起動 = 手動 → 表示
+    (False, False, "1.1.9", (True, True)),
+    (False, False, "1.10.0", (False, True)),    # 版の比較は数値で（文字列比較しない）
     (True, True, "1.2.0", (True, True)),        # v1.2.0 の更新（非表示だった）
     (False, True, "1.2.0", (False, True)),      # v1.2.0 の更新（画面を開いていた）→ 表示
     (False, False, "", (False, False)),         # 新規インストール → 表示
