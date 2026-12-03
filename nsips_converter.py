@@ -22,6 +22,7 @@ import threading
 import traceback
 import datetime
 import tempfile
+import time
 import subprocess
 import urllib.request
 
@@ -88,6 +89,11 @@ EXE_NAME      = "NSIPSConverter.exe"   # リリース資産 / 実行ファイル
 UPDATE_TIMEOUT = 15
 # 自動更新: 画面表示中・TXT 処理中は適用を待ち、この間隔で再確認する
 AUTO_UPDATE_RETRY_MS = 30 * 1000
+DOWNLOAD_TIMEOUT = 60                  # ダウンロードの通信待ち（秒）
+MIN_EXE_BYTES = 1000000                # これより小さい「exe」は壊れている（エラーページ等）
+UPDATE_TMP_PREFIX = "nsips_update_"
+# 自動更新のやり直しループの歯止め（適用を試みた版・回数）
+ATTEMPT_PATH = os.path.join(BASE_DIR, update_launch.ATTEMPT_NAME)
 
 try:
     import certifi
@@ -391,10 +397,13 @@ class Updater:
         self.app = app
         self._latest = None
         self._url = None
-        self._busy = False          # ダウンロード中、または適用待ち
+        self._size = None           # GitHub API の asset size
+        self._digest = None         # GitHub API の asset digest（"sha256:..."、無い場合あり）
+        self._busy = False          # ダウンロード中
         self._auto = False          # 起動時の自動更新（画面を閉じている時だけ適用）
-        self._prepared = None       # (new_exe, tmp_dir) 適用待ちの新版
+        self._prepared = None       # (new_exe, tmp_dir, 大きさ, 準備した時刻) 適用待ちの新版
         self._wait_reason = None
+        self.blocked_target = None  # 自動適用をやめている版（やり直しが続いた）
 
     def check_async(self, silent=True):
         threading.Thread(target=self._check, args=(silent,), daemon=True).start()
@@ -406,13 +415,15 @@ class Updater:
             with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT, context=_SSL_CTX) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             remote = str(data.get("tag_name", "")).lstrip("v")
-            url = None
+            url = size = digest = None
             for a in data.get("assets", []):
                 n = a.get("name", "")
                 if isinstance(n, str) and n.lower().endswith(".exe"):
                     url = a.get("browser_download_url")
+                    size = a.get("size")
+                    digest = a.get("digest")
                     break
-            self.app.after(0, lambda: self._done(remote, url, silent))
+            self.app.after(0, lambda: self._done(remote, url, silent, size, digest))
         except Exception as e:
             # e は except を抜けると消えるので既定引数で束縛する（NameError 防止）
             self.app.after(0, lambda e=e: self._fail(e, silent))
@@ -421,15 +432,19 @@ class Updater:
         if not silent:
             self.app.log("更新チェック失敗: %s" % e)
 
-    def _done(self, remote, url, silent):
+    def _done(self, remote, url, silent, size=None, digest=None):
         if not remote:
             if not silent:
                 self.app.log("リリース情報が取得できませんでした")
             return
         if compare_versions(remote, APP_VERSION) > 0 and url:
             self._latest, self._url = remote, url
+            self._size, self._digest = size, digest
             self.app.log("新しいバージョン v%s が利用可能です（現在 v%s）" % (remote, APP_VERSION))
             if silent:
+                if not update_launch.auto_allowed(self.blocked_target, remote):
+                    self.app.log(update_launch.blocked_message(remote))
+                    return
                 self._start_auto()      # 起動時の自動チェック: ダイアログを出さない
             else:
                 self._ask()             # ［更新を確認］: 確認してから
@@ -437,16 +452,28 @@ class Updater:
             self.app.log("最新版です (v%s)" % APP_VERSION)
 
     def _start_auto(self):
-        """起動時の自動更新。確認ダイアログを出さずに裏でダウンロードし、画面を閉じていて
-        TXT を処理していないときに適用する（更新中のコンソールも、更新後の画面も出さない）。"""
-        if self._busy or not self._url:
+        """起動時の自動更新。確認ダイアログを出さない。画面を閉じているときに裏で
+        ダウンロードし、TXT を処理していなければ適用する（更新中のコンソールも、
+        更新後の画面も出さない）。画面を出したままの PC では、閉じるまでダウンロードしない。"""
+        if self._busy or self._prepared or not self._url:
             return
         if not getattr(sys, "frozen", False):
             self.app.log("※開発モードのため自動更新はスキップします（exe版で有効）")
             return
-        self._busy = True
         self._auto = True
-        self.app.log("更新をダウンロードしています（TXT を処理していないときに自動で適用します）")
+        self.app.log("画面を閉じていて TXT を処理していないときに、自動で更新します。")
+        self._auto_tick()
+
+    def _auto_tick(self):
+        """自動更新: 画面が閉じられるのを待ってからダウンロードを始める（主スレッド）。"""
+        if not self._auto or self._busy or self._prepared or self.app._quitting:
+            return
+        if not self.app.is_hidden():
+            self._note_wait("画面を表示している")
+            self.app.after(AUTO_UPDATE_RETRY_MS, self._auto_tick)
+            return
+        self._busy = True
+        self.app.log("更新をダウンロードしています…")
         threading.Thread(target=self._apply, daemon=True).start()
 
     def _ask(self):
@@ -475,62 +502,119 @@ class Updater:
         threading.Thread(target=self._apply, daemon=True).start()
 
     def _apply(self):
-        """新版をダウンロードする（適用はしない）。"""
+        """新版をダウンロードして検証する（適用はしない）。
+        大きさ（Content-Length・公開情報）・先頭 MZ・公開情報の sha256 を確かめる。"""
+        import hashlib
+        import shutil
         tmp_dir = None
         try:
-            tmp_dir = tempfile.mkdtemp(prefix="nsips_update_")
+            tmp_dir = tempfile.mkdtemp(prefix=UPDATE_TMP_PREFIX)
             new_exe = os.path.join(tmp_dir, EXE_NAME)
-            with urllib.request.urlopen(self._url, context=_SSL_CTX) as resp, open(new_exe, "wb") as f:
+            h = hashlib.sha256()
+            expected = None
+            with urllib.request.urlopen(self._url, timeout=DOWNLOAD_TIMEOUT,
+                                        context=_SSL_CTX) as resp, open(new_exe, "wb") as f:
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit():
+                    expected = int(cl)
                 while True:
                     chunk = resp.read(1024 * 256)
                     if not chunk:
                         break
+                    h.update(chunk)
                     f.write(chunk)
-            self.app.after(0, lambda: self._ready(new_exe, tmp_dir))
+                f.flush()
+                os.fsync(f.fileno())
+            update_launch.verify_download(new_exe, h.hexdigest(), expected, self._size,
+                                          self._digest, require_exe=True,
+                                          min_size=MIN_EXE_BYTES)
+            size = os.path.getsize(new_exe)
+            self.app.after(0, lambda: self._ready(new_exe, tmp_dir, size))
         except Exception as e:
-            self._busy = False
             if tmp_dir:
-                import shutil
                 shutil.rmtree(tmp_dir, ignore_errors=True)
             # 旧版のまま動き続けるので画面は出さない（自動更新は次回起動時に再試行）
-            self.app.after(0, lambda e=e: self.app.log("更新エラー: %s" % e))
+            self.app.after(0, lambda e=e: self._download_failed(e))
 
-    def _ready(self, new_exe, tmp_dir):
+    def _download_failed(self, e):
+        self._busy = False
+        self.app.log("更新エラー: %s" % e)
+
+    def _ready(self, new_exe, tmp_dir, size):
+        self._busy = False
         self.app.log("ダウンロード完了。")
-        self._prepared = (new_exe, tmp_dir)
+        self._prepared = (new_exe, tmp_dir, size, time.time())
         self._finish()
 
-    def _blocker(self):
-        """更新を今は適用しない理由。None なら適用してよい。"""
-        if self._auto and not self.app.is_hidden():
-            # 自動更新は画面を見ている人の前で再起動しない
-            return "画面を表示している"
-        if not self.app.is_idle():
-            return "TXT の処理中"
-        return None
+    def _prepared_ok(self):
+        """適用直前の確認: 準備物が残っていて、大きさが変わっておらず、古すぎないか。"""
+        new_exe, _tmp, size, at = self._prepared
+        if not update_launch.prepared_is_fresh(at):
+            return False
+        try:
+            if os.path.getsize(new_exe) != size:
+                return False
+            with open(new_exe, "rb") as f:
+                return f.read(2) == b"MZ"
+        except OSError:
+            return False
+
+    def _discard_prepared(self):
+        import shutil
+        tmp_dir = self._prepared[1]
+        self._prepared = None
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        self.app.log("ダウンロード済みの更新を破棄しました（古くなった・ファイルが変わった）。取り直します。")
+
+    def _note_wait(self, why):
+        if why == self._wait_reason:
+            return
+        self._wait_reason = why
+        if why == "画面を表示している":
+            self.app.log("新しい版があります。画面を閉じると自動で更新します"
+                         "（今すぐ更新するには［更新を確認］）。")
+        else:
+            self.app.log("更新の準備ができました。%sのため、終わりしだい適用します。" % why)
 
     def _finish(self):
-        """適用待ちの新版を、適用してよい状態になったら適用する（主スレッド）。"""
+        """適用待ちの新版を、適用してよい状態になったら適用する（主スレッド）。
+        TXT 処理のロックを判定と同時に取り、終了まで持ち続ける（判定後の処理開始を防ぐ）。"""
         if not self._prepared or self.app._quitting:
             return
-        why = self._blocker()
-        if why:
-            if why != self._wait_reason:
-                self._wait_reason = why
-                if why == "画面を表示している":
-                    self.app.log("更新の準備ができました。画面を閉じると自動で適用します"
-                                 "（今すぐ適用するには［更新を確認］）。")
-                else:
-                    self.app.log("更新の準備ができました。%sのため、終わりしだい適用します。" % why)
+        if not self._prepared_ok():
+            self._discard_prepared()
+            if self._auto:
+                self.app.after(AUTO_UPDATE_RETRY_MS, self._auto_tick)
+            else:
+                self._busy = True
+                threading.Thread(target=self._apply, daemon=True).start()
+            return
+        if self._auto and not self.app.is_hidden():
+            # 自動更新は画面を見ている人の前で再起動しない
+            self._note_wait("画面を表示している")
             self.app.after(AUTO_UPDATE_RETRY_MS, self._finish)
             return
-        new_exe, tmp_dir = self._prepared
+        if not self.app.try_hold_idle():
+            self._note_wait("TXT の処理中")
+            self.app.after(AUTO_UPDATE_RETRY_MS, self._finish)
+            return
+        new_exe, tmp_dir, _size, _at = self._prepared
+        # やり直しループの歯止め: 適用を試みた版・回数を先に記録する。記録できないときは
+        # 自動では適用しない（失敗が続いても止められないため）
+        if not update_launch.record_attempt(ATTEMPT_PATH, self._latest) and self._auto:
+            self.app.release_idle()
+            self._discard_prepared()
+            self.app.log("更新の記録を保存できないため、自動更新を中止しました"
+                         "（［更新を確認］で手動更新できます）。")
+            return
         self.app.log("更新を適用します…")
         self._swap(new_exe, tmp_dir)
 
     def _swap(self, new_exe, tmp_dir):
         cur_exe = sys.executable
         log_path = os.path.join(BASE_DIR, "update_error.log")
+        backup = cur_exe + ".update_bak"
+        ul = update_launch
         # 再起動後も今と同じ見え方にする（非表示で動いていたら非表示のまま）。
         # --relaunch: 旧版の終了が遅れても多重起動防止で起動を諦めないよう待つ
         # --relaunch=<自分の PID>:<作成時刻>: 新版が「止めてよい旧プロセス」を特定するため
@@ -538,13 +622,19 @@ class Updater:
         relaunch_args = instance_guard.relaunch_arg() if instance_guard else RELAUNCH_ARG
         if self.app.is_hidden():
             relaunch_args += " " + AUTOSTART_ARG
-        lines = [
-            "@echo off",
-            "chcp 65001 > nul",
+        start = 'start "" "%s" %s' % (cur_exe, relaunch_args)
+        lines = ["@echo off", "chcp 65001 > nul"]
+        # onefile の旧プロセスが伝える PyInstaller の変数を消す。残っていると新しい exe が
+        # 「Security validation failure: parent process has different executable!」で起動しない
+        lines += ul.bat_env_clear_lines()
+        lines += [
             "echo NSIPS Converter を更新中...",
-            "timeout /t 3 /nobreak > nul",
-            'taskkill /F /IM "%s" > nul 2>&1' % EXE_NAME,
-            "timeout /t 2 /nobreak > nul",
+            '"%s" /t 3 /nobreak > nul' % ul.TIMEOUT,
+            '"%s" /F /IM "%s" > nul 2>&1' % (ul.TASKKILL, EXE_NAME),
+            '"%s" /t 2 /nobreak > nul' % ul.TIMEOUT,
+            # 置き換えに失敗したとき戻せるよう、旧 exe を退避する（退避できなければ触らない）
+            'copy /y "%s" "%s" > nul' % (cur_exe, backup),
+            "if errorlevel 1 goto nobackup",
             # 終了直後は exe がまだ掴まれていることがあるので、置き換えを再試行する
             "set /a tries=0",
             ":retry",
@@ -552,30 +642,43 @@ class Updater:
             "if not errorlevel 1 goto copied",
             "set /a tries+=1",
             "if %tries% GEQ 30 goto failed",
-            "timeout /t 2 /nobreak > nul",
+            '"%s" /t 2 /nobreak > nul' % ul.TIMEOUT,
             "goto retry",
             ":failed",
-            # 置き換えできなかった: 旧版のまま起動し直す（止まったままにしない）
+            # 置き換えできなかった: 旧 exe に戻して旧版のまま起動し直す（止まったままにしない）
+            'copy /y "%s" "%s" > nul' % (backup, cur_exe),
             'echo [ERROR] copy failed > "%s"' % log_path,
-            'start "" "%s" %s' % (cur_exe, relaunch_args),
+            start,
+            'del "%s" 2> nul' % backup,
+            'rmdir /s /q "%s" 2> nul' % tmp_dir,
+            "exit /b 1",
+            ":nobackup",
+            'echo [ERROR] backup failed > "%s"' % log_path,
+            start,
             'rmdir /s /q "%s" 2> nul' % tmp_dir,
             "exit /b 1",
             ":copied",
             # 起動してから一時フォルダを消す。この bat 自身が一時フォルダの中にあるので、
             # 先に消すと次の行を読めずに bat が終わり、新版が起動しない（v1.2.0 までの不具合）
-            'start "" "%s" %s' % (cur_exe, relaunch_args),
+            start,
+            'del "%s" 2> nul' % backup,
             'rmdir /s /q "%s" 2> nul' % tmp_dir,
         ]
         bat = os.path.join(tmp_dir, "apply_update.bat")
         try:
             with open(bat, "w", encoding="utf-8") as f:
                 f.write("\r\n".join(lines) + "\r\n")
-            # 入れ替え用のコンソール画面は出さない（CREATE_NO_WINDOW でも timeout 等は動く）
+            # 入れ替え用のコンソール画面は出さない（CREATE_NO_WINDOW でも timeout 等は動く）。
+            # PyInstaller の変数を除いた環境で起動する（bat 内の set と二重の対策）
             subprocess.Popen(["cmd", "/c", bat],
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                             env=ul.clean_env())
         except OSError as e:
+            import shutil
             self._busy = False
             self._prepared = None
+            self.app.release_idle()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             self.app.log("更新の起動に失敗: %s" % e)
             return
         self.app.quit_app()
@@ -595,6 +698,7 @@ class App:
         self.processed = set(self.cfg.get("processed", []))
         self._persist_lock = threading.RLock()   # cfg / processed / config.json の保存を直列化
         self._scan_lock = threading.Lock()       # TXT 処理中（自動更新はこの間待つ）
+        self._holding_scan_lock = False          # 自動更新の適用のために持っている
         self._seen_version_saved = True          # 今回の版を設定に記録できたか
         self.monitoring = False
         self._stop_evt = threading.Event()
@@ -666,6 +770,7 @@ class App:
         self.log("ツールを起動しました。 (v%s)%s" % (
             APP_VERSION, "  ※スタートアップ起動（ウィンドウ非表示）" if autostart else ""))
         self._report_update_failure()
+        self._startup_update_housekeeping()
         try:
             msg = migrate_startup_registration()
             if msg:
@@ -700,6 +805,35 @@ class App:
     def is_idle(self):
         """TXT の処理中でないか（自動更新の適用はこの間待つ）。"""
         return not self._scan_lock.locked()
+
+    def try_hold_idle(self):
+        """TXT 処理のロックを待たずに取る。取れたら True（更新で終了するまで持ち続ける。
+        判定と終了の間に新しい TXT 処理が始まらないように）。"""
+        if self._holding_scan_lock:
+            return True
+        if self._scan_lock.acquire(blocking=False):
+            self._holding_scan_lock = True
+            return True
+        return False
+
+    def release_idle(self):
+        if self._holding_scan_lock:
+            self._holding_scan_lock = False
+            self._scan_lock.release()
+
+    def _startup_update_housekeeping(self):
+        """前のプロセスが残した更新用一時フォルダを消し、自動更新のやり直しが続いていないかを
+        確かめる（続いていれば自動適用をやめ、1 度だけ画面で知らせる）。"""
+        try:
+            update_launch.cleanup_stale_dirs(UPDATE_TMP_PREFIX)
+        except Exception:
+            pass
+        blocked, notify = update_launch.check_attempt(ATTEMPT_PATH, APP_VERSION)
+        self.updater.blocked_target = blocked
+        if blocked:
+            self.log(update_launch.blocked_message(blocked))
+            if notify:
+                self.root.after(2000, self.show_window)
 
     def show_window(self):
         self.root.deiconify()

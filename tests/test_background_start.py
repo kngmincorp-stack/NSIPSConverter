@@ -87,6 +87,8 @@ def test_migrate_registry_noop_when_not_frozen(monkeypatch):
 @pytest.fixture
 def app_factory(tmp_path, monkeypatch):
     monkeypatch.setattr(nc, "CONFIG_PATH", str(tmp_path / "config.json"))
+    monkeypatch.setattr(nc, "ATTEMPT_PATH", str(tmp_path / "update_attempt.json"))
+    monkeypatch.setattr(nc, "UPDATE_TMP_PREFIX", "zz_test_never_matches_")
     monkeypatch.setattr(nc.Updater, "check_async", lambda self, silent=True: None)
     monkeypatch.setattr(nc, "migrate_startup_registration", lambda: None)
     monkeypatch.setattr(nc, "startup_enabled", lambda: False)
