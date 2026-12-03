@@ -6,12 +6,14 @@ NSIPS TXT → CSV 転記ツール
 内容を抽出して、元TXTと同名の .csv として出力フォルダへ保存する常駐GUIツール。
 
 ・処理済みTXTはファイル名で記録し、監視再開・再起動後も再処理しない
-・Windowsスタートアップ登録チェックボックス
+・Windowsスタートアップ登録チェックボックス（--autostart = ウィンドウを出さずに監視開始）
+・×で閉じても監視は続く（完全終了は［終了］ボタン）。多重起動防止
 ・パッチ更新システム(GitHub Releasesベース自動更新) / 更新履歴表示
 依存: 標準ライブラリのみ (openpyxl不要)
 """
 
 import os
+import re
 import sys
 import csv
 import json
@@ -30,6 +32,13 @@ try:
     import winreg  # Windows のみ
 except ImportError:
     winreg = None
+
+if os.name == "nt":
+    # 多重起動防止・起動済みウィンドウの前面化。Windows では必須なので、同梱漏れ等で
+    # 読めない時は黙ってガード無しで動かさず、起動時にエラーとして気づけるようにする
+    import instance_guard
+else:
+    instance_guard = None
 
 # ---------------------------------------------------------------------------
 # パス解決 (PyInstaller onefile / スクリプト 両対応)
@@ -58,6 +67,17 @@ CSV_ENCODING  = "cp932"                # 出力CSVの文字コード (Shift-JIS)
 # Windows スタートアップ登録
 STARTUP_KEY   = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_NAME  = "NSIPSConverter"
+AUTOSTART_ARG = "--autostart"          # スタートアップ起動 = ウィンドウを出さずに監視開始
+RELAUNCH_ARG  = "--relaunch"           # 自動更新後の再起動（旧版の終了を待ってから起動）
+
+# 多重起動防止（同じ TXT を 2 つのプロセスで処理しないため）
+MUTEX_NAME    = "Global\\NSIPSConverter_single_instance"
+RELAUNCH_WAIT_SEC = 60
+
+# スタートアップ起動時、フォルダ（ネットワークドライブ等）が見えるまで再確認する
+AUTOSTART_RETRY_SEC = 10
+# この回数（=約2分）待っても監視を始められなければウィンドウを出して知らせる
+AUTOSTART_SHOW_AFTER = 12
 
 # GitHub Releases 自動更新
 GITHUB_REPO   = "kngmincorp-stack/NSIPSConverter"
@@ -228,11 +248,30 @@ def load_config():
 
 
 def save_config(cfg):
+    """一時ファイルに書いてから置き換える（書き込み途中で落ちても config.json を壊さない）。"""
+    tmp = CONFIG_PATH + ".tmp"
     try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        # ウイルス対策・バックアップ等が config.json を一瞬開いていると置き換えに
+        # 失敗する（Windows）。短く再試行して、保存が黙って失われるのを防ぐ
+        for i in range(20):
+            try:
+                os.replace(tmp, CONFIG_PATH)
+                return True
+            except PermissionError:
+                import time
+                time.sleep(0.05)
+        os.replace(tmp, CONFIG_PATH)
+        return True
     except Exception:
-        pass
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +288,11 @@ def startup_enabled():
         return False
 
 
+def startup_command(exe):
+    """スタートアップに登録するコマンド。--autostart でウィンドウを出さずに起動する。"""
+    return '"%s" %s' % (exe, AUTOSTART_ARG)
+
+
 def set_startup(enable):
     """スタートアップ登録/解除。frozen(exe)時のみ意味を持つ。"""
     if winreg is None:
@@ -256,12 +300,83 @@ def set_startup(enable):
     exe = sys.executable
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if enable:
-            winreg.SetValueEx(k, STARTUP_NAME, 0, winreg.REG_SZ, '"%s"' % exe)
+            winreg.SetValueEx(k, STARTUP_NAME, 0, winreg.REG_SZ, startup_command(exe))
         else:
             try:
                 winreg.DeleteValue(k, STARTUP_NAME)
             except OSError:
                 pass
+
+
+_UNQUOTED_EXE = re.compile(r"(?i)^(.+?\.exe)(?=\s|$)")
+
+
+def split_run_command(cmd):
+    """Run キーのコマンド文字列を (exe パス, 引数文字列) に分ける。解釈できなければ None。"""
+    if not isinstance(cmd, str):
+        return None
+    s = cmd.strip()
+    if not s:
+        return None
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        if end <= 1:
+            return None
+        exe, rest = s[1:end], s[end + 1:]
+        if rest and not rest[0].isspace():
+            return None     # "a"b のような曖昧な形は触らない
+    else:
+        m = _UNQUOTED_EXE.match(s)
+        if not m:
+            return None
+        exe, rest = m.group(1), s[m.end():]
+    return exe, rest.strip()
+
+
+def _same_path(a, b):
+    try:
+        return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+    except Exception:
+        return False
+
+
+def migrated_run_command(cmd, own_exe):
+    """v1.1.0 以前の登録（引数なしで自分の exe を指す）なら --autostart 付きの新しい
+    コマンドを返す。書き換え不要・書き換えてはいけない場合は None。
+
+    ・別の場所の exe を指す登録は触らない（別フォルダのコピー・他 PC 由来の登録を壊さない）
+    ・既に引数がある登録は触らない（--autostart 済み、または利用者が手で変えたもの）
+    ・exe パスの文字列は登録済みのものをそのまま使い、引数を足すだけにする
+    """
+    parts = split_run_command(cmd)
+    if parts is None:
+        return None
+    exe, args = parts
+    if args:
+        return None
+    if not own_exe or not _same_path(exe, own_exe):
+        return None
+    return startup_command(exe)
+
+
+def migrate_startup_registration():
+    """既存のスタートアップ登録（引数なし）を --autostart 付きへ自己修復する。
+    登録が無い PC には何も書かない。戻り値: ログ用の説明文（変更なしは None）。"""
+    if winreg is None or not getattr(sys, "frozen", False):
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY) as k:
+            cur, typ = winreg.QueryValueEx(k, STARTUP_NAME)
+    except OSError:
+        return None     # 未登録 → 何もしない
+    if typ not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+        return None
+    new = migrated_run_command(cur, sys.executable)
+    if not new or new == cur:
+        return None
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, STARTUP_NAME, 0, typ, new)
+    return "スタートアップ登録を更新しました（PC起動時はウィンドウを出さずに監視します）"
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +407,8 @@ class Updater:
                     break
             self.app.after(0, lambda: self._done(remote, url, silent))
         except Exception as e:
-            self.app.after(0, lambda: self._fail(e, silent))
+            # e は except を抜けると消えるので既定引数で束縛する（NameError 防止）
+            self.app.after(0, lambda e=e: self._fail(e, silent))
 
     def _fail(self, e, silent):
         if not silent:
@@ -346,6 +462,13 @@ class Updater:
     def _swap(self, new_exe, tmp_dir):
         cur_exe = sys.executable
         log_path = os.path.join(BASE_DIR, "update_error.log")
+        # 再起動後も今と同じ見え方にする（非表示で動いていたら非表示のまま）。
+        # --relaunch: 旧版の終了が遅れても多重起動防止で起動を諦めないよう待つ
+        # --relaunch=<自分の PID>:<作成時刻>: 新版が「止めてよい旧プロセス」を特定するため
+        # （onefile では自分＝Python が動く子プロセスが多重起動防止を持つのでこの PID）
+        relaunch_args = instance_guard.relaunch_arg() if instance_guard else RELAUNCH_ARG
+        if self.app.is_hidden():
+            relaunch_args += " " + AUTOSTART_ARG
         lines = [
             "@echo off",
             "chcp 65001 > nul",
@@ -359,7 +482,7 @@ class Updater:
             "  exit /b 1",
             ")",
             'rmdir /s /q "%s" 2> nul' % tmp_dir,
-            'start "" "%s"' % cur_exe,
+            'start "" "%s" %s' % (cur_exe, relaunch_args),
             'del "%~f0"',
         ]
         bat = os.path.join(tmp_dir, "apply_update.bat")
@@ -372,17 +495,22 @@ class Updater:
             self._busy = False
             self.app.log("更新の起動に失敗: %s" % e)
             return
-        self.app.root.destroy()
+        self.app.quit_app()
 
 
 # ---------------------------------------------------------------------------
 # GUI アプリ
 # ---------------------------------------------------------------------------
 class App:
-    def __init__(self, root):
+    def __init__(self, root, autostart=False):
         self.root = root
+        self.autostart = autostart          # スタートアップ起動（ウィンドウを出さずに開始）
+        self._autostart_tries = 0
+        self._pending_changelog = None      # 非表示起動中は更新履歴を表示時まで保留
+        self._quitting = False
         self.cfg = load_config()
         self.processed = set(self.cfg.get("processed", []))
+        self._persist_lock = threading.RLock()   # cfg / processed / config.json の保存を直列化
         self.monitoring = False
         self._stop_evt = threading.Event()
         self.updater = Updater(self)
@@ -435,7 +563,11 @@ class App:
         frm_u.pack(fill="x", **pad)
         ttk.Button(frm_u, text="更新履歴", command=self.show_changelog).pack(side="left", padx=4)
         ttk.Button(frm_u, text="更新を確認", command=lambda: self.updater.check_async(silent=False)).pack(side="left", padx=4)
+        ttk.Button(frm_u, text="終了", command=self.quit_app).pack(side="right", padx=4)
         ttk.Label(frm_u, text="バージョン v%s" % APP_VERSION, foreground="#666").pack(side="right", padx=8)
+        ttk.Label(root, text="×で閉じても監視は続きます（アプリランチャーのパネルで再表示）。"
+                             "完全に止めるときは［終了］を押してください。",
+                  foreground="#666").pack(anchor="w", padx=10)
 
         # ログ
         frm_l = ttk.LabelFrame(root, text="ログ")
@@ -444,18 +576,74 @@ class App:
         self.log_box.pack(fill="both", expand=True, padx=6, pady=6)
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.log("ツールを起動しました。 (v%s)" % APP_VERSION)
+        # ウィンドウが表示された時（ランチャーからの表示を含む）に保留中の更新履歴を出す
+        root.bind("<Map>", self._on_map, add="+")
+        self.log("ツールを起動しました。 (v%s)%s" % (
+            APP_VERSION, "  ※スタートアップ起動（ウィンドウ非表示）" if autostart else ""))
+        try:
+            msg = migrate_startup_registration()
+            if msg:
+                self.log(msg)
+        except OSError as e:
+            self.log("スタートアップ登録の更新に失敗: %s" % e)
 
         self.maybe_show_changelog_on_update()
         self.updater.check_async(silent=True)
         # フォルダが設定済みなら自動で監視開始(スタートアップ起動時も無操作で稼働)
         self.root.after(500, self.auto_start_if_ready)
 
+    def is_hidden(self):
+        try:
+            return self.root.state() == "withdrawn"
+        except tk.TclError:
+            return False
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _on_map(self, event):
+        if event.widget is not self.root or not self._pending_changelog:
+            return
+        text, title = self._pending_changelog
+        self._pending_changelog = None
+        self.root.after(200, lambda: self._changelog_window(text, title))
+
+    def _folders_ready(self):
+        return bool(self.var_watch.get() and os.path.isdir(self.var_watch.get())
+                    and self.var_out.get() and os.path.isdir(self.var_out.get()))
+
     def auto_start_if_ready(self):
-        if (self.var_watch.get() and os.path.isdir(self.var_watch.get())
-                and self.var_out.get() and os.path.isdir(self.var_out.get())):
+        if self.monitoring or self._quitting:
+            return
+        if self._folders_ready():
             self.log("設定済みフォルダを検出。自動で監視を開始します。")
             self.start_monitor()
+            return
+        if not self.autostart:
+            return
+        if not self.var_watch.get().strip() or not self.var_out.get().strip():
+            # フォルダが未設定: 待っても直らないので、すぐウィンドウを出して知らせる
+            self.log("⚠ 監視元/出力先フォルダが未設定のため、自動で監視を開始できません。")
+            if self.is_hidden():
+                self.show_window()
+            return
+        # スタートアップ起動: PC 起動直後はネットワークドライブの接続が遅れることがあるので
+        # 見えるまで再確認する。しばらく待っても始められなければウィンドウを出して知らせる
+        # （非表示のまま止まっていることに誰も気づかない、を防ぐ）。
+        self._autostart_tries += 1
+        if self._autostart_tries == 1:
+            self.log("監視元/出力先フォルダが見つからないため、%d秒ごとに再確認します。"
+                     % AUTOSTART_RETRY_SEC)
+        if self._autostart_tries == AUTOSTART_SHOW_AFTER:
+            self.log("⚠ 自動起動で監視を開始できていません。フォルダの設定を確認してください。")
+            if self.is_hidden():
+                self.show_window()
+        self.root.after(int(AUTOSTART_RETRY_SEC * 1000), self.auto_start_if_ready)
 
     # after() ラッパ
     def after(self, ms, fn):
@@ -493,7 +681,12 @@ class App:
         last = self.cfg.get("last_seen_version", "")
         if last != APP_VERSION:
             if last:
-                self._changelog_window(read_changelog(), "更新されました (v%s)" % APP_VERSION)
+                text, title = read_changelog(), "更新されました (v%s)" % APP_VERSION
+                if self.is_hidden():
+                    # 非表示起動中に更新履歴だけが画面に出ないよう、表示されるまで保留
+                    self._pending_changelog = (text, title)
+                else:
+                    self._changelog_window(text, title)
             self.cfg["last_seen_version"] = APP_VERSION
             self.persist()
 
@@ -530,10 +723,24 @@ class App:
             messagebox.showwarning("フォルダ", "有効なフォルダが指定されていません。")
 
     def persist(self):
-        self.cfg["watch_folder"] = self.var_watch.get()
-        self.cfg["output_folder"] = self.var_out.get()
-        self.cfg["processed"] = sorted(self.processed)
-        save_config(self.cfg)
+        """設定と処理済み記録を保存する。画面（×・フォルダ選択）と監視スレッドの両方から
+        呼ばれるので、ロックで直列化する（同時書き込みや走査中の set 変更で
+        config.json＝フォルダ設定と処理済み記録を壊さないため）。"""
+        # 画面の入力値は画面（主スレッド）から呼ばれた時だけ読む。監視スレッドからは
+        # 最後に保存したフォルダ設定のまま処理済み記録だけを書く（Tk を別スレッドから
+        # 触らない。終了処理中など mainloop が回っていない時に例外で保存が抜けるため）
+        on_main = threading.current_thread() is threading.main_thread()
+        watch = self.var_watch.get() if on_main else None
+        out = self.var_out.get() if on_main else None
+        with self._persist_lock:
+            if on_main:
+                self.cfg["watch_folder"] = watch
+                self.cfg["output_folder"] = out
+            self.cfg["processed"] = sorted(self.processed)
+            ok = save_config(self.cfg)
+        if not ok:
+            # 元の config.json は無傷。処理済み記録はメモリに残り、次回の保存で書かれる
+            self.log("⚠ 設定の保存に失敗しました（次回の保存で再試行します）。")
 
     # 処理 (ファイル名で処理済み判定 → 再起動・監視再開後も再処理しない)
     def process_file(self, path):
@@ -580,7 +787,8 @@ class App:
         done = 0
         for f in todo:
             if self.process_file(os.path.join(wdir, f)):
-                self.processed.add(f)
+                with self._persist_lock:
+                    self.processed.add(f)
                 done += 1
             else:
                 # 失敗した場合も再試行を避けるなら add するが、
@@ -595,7 +803,8 @@ class App:
 
     def clear_processed(self):
         if messagebox.askyesno("確認", "処理済み履歴をクリアします。\n次回スキャン時に全TXTが再処理されます。よろしいですか？"):
-            self.processed.clear()
+            with self._persist_lock:
+                self.processed.clear()
             self.persist()
             self.log("処理済み履歴をクリアしました。")
 
@@ -640,15 +849,65 @@ class App:
 
     # 終了
     def on_close(self):
-        self.stop_monitor()
+        """×ボタン: 監視は続けたままウィンドウを隠す（完全終了は［終了］ボタン）。"""
         self.persist()
-        self.root.destroy()
+        self.root.withdraw()
+        if self.monitoring:
+            self.log("ウィンドウを閉じました。監視は続いています。")
+
+    def quit_app(self):
+        if self._quitting:
+            return
+        self._quitting = True
+        # 途中で例外が出ても必ずウィンドウ破棄まで進める（止まると監視停止済みのまま
+        # 多重起動防止を握り続け、更新後の新版が起動できなくなるため）
+        try:
+            if self.monitoring:
+                self.stop_monitor()
+        except Exception:
+            pass
+        try:
+            self.persist()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
 
 def main():
+    autostart = AUTOSTART_ARG in sys.argv[1:]
+    taken_over = 0
+    if instance_guard is not None:
+        relaunch, old_target = instance_guard.parse_relaunch(sys.argv[1:])
+        if relaunch:
+            # 自動更新後: 旧版の終了を待ち、終了し損ねていれば bat が指定した旧プロセス
+            # （PID と作成時刻が一致するもの）だけ止めて引き継ぐ。利用者が起動した正常な
+            # インスタンスは止めない。引き継げなければ画面で知らせる（黙って終了しない）
+            ok, taken_over = instance_guard.acquire_for_relaunch(
+                MUTEX_NAME, RELAUNCH_WAIT_SEC, target=old_target, title="NSIPS 転記ツール")
+            if not ok:
+                return
+        elif not instance_guard.acquire(MUTEX_NAME):
+            # 既に起動している。スタートアップの重複は何もせず終了し、
+            # 手動（ランチャー含む）の 2 つ目は動いている方の画面を出す。
+            if not autostart and not instance_guard.show_existing():
+                instance_guard.message(
+                    "NSIPS 転記ツール",
+                    "NSIPS 転記ツールは既に起動しています。\n"
+                    "アプリランチャーのパネルをクリックすると画面を表示できます。")
+            return
     root = tk.Tk()
-    App(root)
+    if autostart:
+        root.withdraw()     # スタートアップ起動: ウィンドウを出さずに監視だけ始める
+    app = App(root, autostart=autostart)
+    if taken_over:
+        app.log("更新前のプロセスが終了しなかったため停止して引き継ぎました（%d 件）" % taken_over)
     root.mainloop()
+    if instance_guard is not None:
+        # 残ったスレッド等でプロセスが終わらず多重起動防止を握り続けるのを防ぐ
+        instance_guard.exit_watchdog()
 
 
 if __name__ == "__main__":
