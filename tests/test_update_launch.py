@@ -145,6 +145,12 @@ def test_attempt_broken_record_is_ignored(tmp_path, content):
     assert ul.load_attempt(str(a))["count"] == 1
 
 
+def test_attempt_writable(tmp_path):
+    assert ul.attempt_writable(str(tmp_path / ul.ATTEMPT_NAME)) is True
+    assert os.listdir(str(tmp_path)) == []                       # 試し書きを残さない
+    assert ul.attempt_writable(str(tmp_path / "no_dir" / ul.ATTEMPT_NAME)) is False
+
+
 def test_version_tuple():
     assert ul.is_newer("1.0.10", "1.0.9")
     assert not ul.is_newer("1.0.9", "1.0.10")

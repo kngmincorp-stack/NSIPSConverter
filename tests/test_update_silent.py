@@ -152,8 +152,62 @@ def test_stale_or_changed_prepared_is_discarded(tmp_path):
     assert swaps == [] and u._prepared is None
     u2, swaps2 = _prepared_updater(app, tmp_path / "b" if (tmp_path / "b").mkdir() is None else tmp_path)
     open(u2._prepared[0], "ab").write(b"tampered")      # 大きさが変わった
+    n = len(app.scheduled)
     u2._finish()
     assert swaps2 == [] and u2._prepared is None
+    # 準備直後に確認へ落ちた: この起動中は取り直さない（30 秒ごとの再ダウンロードを防ぐ）
+    assert u2._auto is False and len(app.scheduled) == n
+    assert any("中止しました" in m for m in app.logs)
+
+
+def test_changed_prepared_manual_does_not_redownload(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(nc.threading, "Thread",
+                        lambda target, daemon=None, args=(): type("T", (), {"start": lambda s: started.append(target)})())
+    app = FakeApp(hidden=False)
+    u, swaps = _prepared_updater(app, tmp_path, auto=False)
+    open(u._prepared[0], "ab").write(b"x")
+    u._finish()
+    assert swaps == [] and started == [] and u._busy is False
+
+
+def test_start_auto_not_writable_does_not_download(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(nc, "ATTEMPT_PATH", str(tmp_path / "no_dir" / "a.json"))
+    started = []
+    monkeypatch.setattr(nc.threading, "Thread",
+                        lambda target, daemon=None, args=(): type("T", (), {"start": lambda s: started.append(target)})())
+    app = FakeApp(hidden=True)
+    u = nc.Updater(app)
+    u._url = "https://example.invalid/x.exe"
+    u._start_auto()
+    assert started == [] and u._auto is False
+    assert any("保存できない" in m for m in app.logs)
+
+
+def test_unexpected_exception_in_swap_releases_lock(tmp_path):
+    app = FakeApp(hidden=True)
+    u, _ = _prepared_updater(app, tmp_path)
+
+    def boom(*a):
+        raise RuntimeError("unexpected")
+    u._swap = boom
+    u._finish()
+    assert not app._scan_lock.locked() and u._prepared is None and app.quit_calls == 0
+    assert any("開始できませんでした" in m for m in app.logs)
+
+
+def test_swap_non_oserror_cleans_and_releases(monkeypatch, tmp_path):
+    d = tmp_path / "upd2"
+    d.mkdir()
+
+    def boom(*a, **k):
+        raise ValueError("bad env")
+    monkeypatch.setattr(nc.subprocess, "Popen", boom)
+    app = FakeApp(hidden=True)
+    app.try_hold_idle()
+    nc.Updater(app)._swap(str(d / "new.exe"), str(d))
+    assert not d.exists() and not app._scan_lock.locked() and app.quit_calls == 0
 
 
 def test_auto_update_stops_when_quitting(tmp_path):

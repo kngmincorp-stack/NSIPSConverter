@@ -163,6 +163,22 @@ def record_attempt(path, target, now=None):
     return _atomic_write(path, json.dumps(rec, ensure_ascii=False))
 
 
+def attempt_writable(path):
+    """記録を書けるか（ダウンロードの前に確かめる。書けない所では自動更新しない）。"""
+    probe = path + ".probe"
+    try:
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("x")
+        os.remove(probe)
+        return True
+    except OSError:
+        try:
+            os.remove(probe)
+        except OSError:
+            pass
+        return False
+
+
 def clear_attempt(path):
     try:
         os.remove(path)

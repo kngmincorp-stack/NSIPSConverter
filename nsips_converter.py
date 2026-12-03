@@ -460,6 +460,11 @@ class Updater:
         if not getattr(sys, "frozen", False):
             self.app.log("※開発モードのため自動更新はスキップします（exe版で有効）")
             return
+        if not update_launch.attempt_writable(ATTEMPT_PATH):
+            # 適用の記録を書けないと、失敗が続いても止められない。ダウンロードもしない
+            self.app.log("更新の記録を保存できない場所のため、自動更新はしません"
+                         "（［更新を確認］で手動更新できます）。")
+            return
         self._auto = True
         self.app.log("画面を閉じていて TXT を処理していないときに、自動で更新します。")
         self._auto_tick()
@@ -559,12 +564,13 @@ class Updater:
         except OSError:
             return False
 
-    def _discard_prepared(self):
+    def _discard_prepared(self, msg=None):
         import shutil
         tmp_dir = self._prepared[1]
         self._prepared = None
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        self.app.log("ダウンロード済みの更新を破棄しました（古くなった・ファイルが変わった）。取り直します。")
+        if msg:
+            self.app.log(msg)
 
     def _note_wait(self, why):
         if why == self._wait_reason:
@@ -582,12 +588,20 @@ class Updater:
         if not self._prepared or self.app._quitting:
             return
         if not self._prepared_ok():
-            self._discard_prepared()
-            if self._auto:
-                self.app.after(AUTO_UPDATE_RETRY_MS, self._auto_tick)
-            else:
-                self._busy = True
-                threading.Thread(target=self._apply, daemon=True).start()
+            if not update_launch.prepared_is_fresh(self._prepared[3]):
+                # 24 時間を超えた準備物だけ取り直す（その間に新しい版が出ているかもしれない）
+                self._discard_prepared("ダウンロード済みの更新が古くなったため破棄しました。取り直します。")
+                if self._auto:
+                    self.app.after(AUTO_UPDATE_RETRY_MS, self._auto_tick)
+                else:
+                    self._busy = True
+                    threading.Thread(target=self._apply, daemon=True).start()
+                return
+            # 準備した直後なのにファイルが消えた・変わった: 取り直しても同じになり得るので、
+            # この起動中の更新は打ち切る（繰り返しダウンロードしない）
+            self._auto = False
+            self._discard_prepared("ダウンロードした更新ファイルが消えたか変わったため、今回の起動中の"
+                                   "更新を中止しました（次回の起動時にもう一度確認します）。")
             return
         if self._auto and not self.app.is_hidden():
             # 自動更新は画面を見ている人の前で再起動しない
@@ -603,12 +617,21 @@ class Updater:
         # 自動では適用しない（失敗が続いても止められないため）
         if not update_launch.record_attempt(ATTEMPT_PATH, self._latest) and self._auto:
             self.app.release_idle()
-            self._discard_prepared()
-            self.app.log("更新の記録を保存できないため、自動更新を中止しました"
-                         "（［更新を確認］で手動更新できます）。")
+            self._auto = False
+            self._discard_prepared("更新の記録を保存できないため、自動更新を中止しました"
+                                   "（［更新を確認］で手動更新できます）。")
             return
         self.app.log("更新を適用します…")
-        self._swap(new_exe, tmp_dir)
+        try:
+            self._swap(new_exe, tmp_dir)
+        except Exception as e:
+            # bat を作る前の想定外の例外でも、ロックを必ず放して監視を続ける
+            import shutil
+            self._busy = False
+            self._prepared = None
+            self.app.release_idle()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            self.app.log("更新の適用を開始できませんでした: %s" % e)
 
     def _swap(self, new_exe, tmp_dir):
         cur_exe = sys.executable
@@ -673,7 +696,8 @@ class Updater:
             subprocess.Popen(["cmd", "/c", bat],
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                              env=ul.clean_env())
-        except OSError as e:
+        except Exception as e:
+            # どんな例外でも TXT 処理のロックを必ず放す（持ったままだと監視が黙って止まる）
             import shutil
             self._busy = False
             self._prepared = None
