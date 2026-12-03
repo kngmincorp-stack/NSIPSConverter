@@ -40,6 +40,8 @@ if os.name == "nt":
 else:
     instance_guard = None
 
+import update_launch   # 更新直後の起動を見分ける（ウィンドウを出さずに起動するため）
+
 # ---------------------------------------------------------------------------
 # パス解決 (PyInstaller onefile / スクリプト 両対応)
 # ---------------------------------------------------------------------------
@@ -84,6 +86,8 @@ GITHUB_REPO   = "kngmincorp-stack/NSIPSConverter"
 API_URL       = "https://api.github.com/repos/%s/releases/latest" % GITHUB_REPO
 EXE_NAME      = "NSIPSConverter.exe"   # リリース資産 / 実行ファイル名
 UPDATE_TIMEOUT = 15
+# 自動更新: 画面表示中・TXT 処理中は適用を待ち、この間隔で再確認する
+AUTO_UPDATE_RETRY_MS = 30 * 1000
 
 try:
     import certifi
@@ -387,7 +391,10 @@ class Updater:
         self.app = app
         self._latest = None
         self._url = None
-        self._busy = False
+        self._busy = False          # ダウンロード中、または適用待ち
+        self._auto = False          # 起動時の自動更新（画面を閉じている時だけ適用）
+        self._prepared = None       # (new_exe, tmp_dir) 適用待ちの新版
+        self._wait_reason = None
 
     def check_async(self, silent=True):
         threading.Thread(target=self._check, args=(silent,), daemon=True).start()
@@ -422,9 +429,25 @@ class Updater:
         if compare_versions(remote, APP_VERSION) > 0 and url:
             self._latest, self._url = remote, url
             self.app.log("新しいバージョン v%s が利用可能です（現在 v%s）" % (remote, APP_VERSION))
-            self._ask()
+            if silent:
+                self._start_auto()      # 起動時の自動チェック: ダイアログを出さない
+            else:
+                self._ask()             # ［更新を確認］: 確認してから
         elif not silent:
             self.app.log("最新版です (v%s)" % APP_VERSION)
+
+    def _start_auto(self):
+        """起動時の自動更新。確認ダイアログを出さずに裏でダウンロードし、画面を閉じていて
+        TXT を処理していないときに適用する（更新中のコンソールも、更新後の画面も出さない）。"""
+        if self._busy or not self._url:
+            return
+        if not getattr(sys, "frozen", False):
+            self.app.log("※開発モードのため自動更新はスキップします（exe版で有効）")
+            return
+        self._busy = True
+        self._auto = True
+        self.app.log("更新をダウンロードしています（TXT を処理していないときに自動で適用します）")
+        threading.Thread(target=self._apply, daemon=True).start()
 
     def _ask(self):
         if not (self._url and self._latest):
@@ -439,11 +462,21 @@ class Updater:
         if not ok:
             self.app.log("更新をキャンセルしました")
             return
+        # 自動更新が適用待ち・ダウンロード中なら、それを手動の更新として今すぐ適用する
+        self._auto = False
+        if self._prepared:
+            self._finish()
+            return
+        if self._busy:
+            self.app.log("更新をダウンロード中です。完了したら適用します。")
+            return
         self.app.log("ダウンロード中…")
         self._busy = True
         threading.Thread(target=self._apply, daemon=True).start()
 
     def _apply(self):
+        """新版をダウンロードする（適用はしない）。"""
+        tmp_dir = None
         try:
             tmp_dir = tempfile.mkdtemp(prefix="nsips_update_")
             new_exe = os.path.join(tmp_dir, EXE_NAME)
@@ -453,11 +486,47 @@ class Updater:
                     if not chunk:
                         break
                     f.write(chunk)
-            self.app.after(0, lambda: self.app.log("ダウンロード完了。更新を適用します…"))
-            self.app.after(0, lambda: self._swap(new_exe, tmp_dir))
+            self.app.after(0, lambda: self._ready(new_exe, tmp_dir))
         except Exception as e:
             self._busy = False
-            self.app.after(0, lambda: self.app.log("更新エラー: %s" % e))
+            if tmp_dir:
+                import shutil
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            # 旧版のまま動き続けるので画面は出さない（自動更新は次回起動時に再試行）
+            self.app.after(0, lambda e=e: self.app.log("更新エラー: %s" % e))
+
+    def _ready(self, new_exe, tmp_dir):
+        self.app.log("ダウンロード完了。")
+        self._prepared = (new_exe, tmp_dir)
+        self._finish()
+
+    def _blocker(self):
+        """更新を今は適用しない理由。None なら適用してよい。"""
+        if self._auto and not self.app.is_hidden():
+            # 自動更新は画面を見ている人の前で再起動しない
+            return "画面を表示している"
+        if not self.app.is_idle():
+            return "TXT の処理中"
+        return None
+
+    def _finish(self):
+        """適用待ちの新版を、適用してよい状態になったら適用する（主スレッド）。"""
+        if not self._prepared or self.app._quitting:
+            return
+        why = self._blocker()
+        if why:
+            if why != self._wait_reason:
+                self._wait_reason = why
+                if why == "画面を表示している":
+                    self.app.log("更新の準備ができました。画面を閉じると自動で適用します"
+                                 "（今すぐ適用するには［更新を確認］）。")
+                else:
+                    self.app.log("更新の準備ができました。%sのため、終わりしだい適用します。" % why)
+            self.app.after(AUTO_UPDATE_RETRY_MS, self._finish)
+            return
+        new_exe, tmp_dir = self._prepared
+        self.app.log("更新を適用します…")
+        self._swap(new_exe, tmp_dir)
 
     def _swap(self, new_exe, tmp_dir):
         cur_exe = sys.executable
@@ -476,23 +545,37 @@ class Updater:
             "timeout /t 3 /nobreak > nul",
             'taskkill /F /IM "%s" > nul 2>&1' % EXE_NAME,
             "timeout /t 2 /nobreak > nul",
+            # 終了直後は exe がまだ掴まれていることがあるので、置き換えを再試行する
+            "set /a tries=0",
+            ":retry",
             'copy /y "%s" "%s" > nul' % (new_exe, cur_exe),
-            "if errorlevel 1 (",
-            '  echo [ERROR] copy failed > "%s"' % log_path,
-            "  exit /b 1",
-            ")",
-            'rmdir /s /q "%s" 2> nul' % tmp_dir,
+            "if not errorlevel 1 goto copied",
+            "set /a tries+=1",
+            "if %tries% GEQ 30 goto failed",
+            "timeout /t 2 /nobreak > nul",
+            "goto retry",
+            ":failed",
+            # 置き換えできなかった: 旧版のまま起動し直す（止まったままにしない）
+            'echo [ERROR] copy failed > "%s"' % log_path,
             'start "" "%s" %s' % (cur_exe, relaunch_args),
-            'del "%~f0"',
+            'rmdir /s /q "%s" 2> nul' % tmp_dir,
+            "exit /b 1",
+            ":copied",
+            # 起動してから一時フォルダを消す。この bat 自身が一時フォルダの中にあるので、
+            # 先に消すと次の行を読めずに bat が終わり、新版が起動しない（v1.2.0 までの不具合）
+            'start "" "%s" %s' % (cur_exe, relaunch_args),
+            'rmdir /s /q "%s" 2> nul' % tmp_dir,
         ]
         bat = os.path.join(tmp_dir, "apply_update.bat")
         try:
             with open(bat, "w", encoding="utf-8") as f:
                 f.write("\r\n".join(lines) + "\r\n")
+            # 入れ替え用のコンソール画面は出さない（CREATE_NO_WINDOW でも timeout 等は動く）
             subprocess.Popen(["cmd", "/c", bat],
-                             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as e:
             self._busy = False
+            self._prepared = None
             self.app.log("更新の起動に失敗: %s" % e)
             return
         self.app.quit_app()
@@ -511,6 +594,8 @@ class App:
         self.cfg = load_config()
         self.processed = set(self.cfg.get("processed", []))
         self._persist_lock = threading.RLock()   # cfg / processed / config.json の保存を直列化
+        self._scan_lock = threading.Lock()       # TXT 処理中（自動更新はこの間待つ）
+        self._seen_version_saved = True          # 今回の版を設定に記録できたか
         self.monitoring = False
         self._stop_evt = threading.Event()
         self.updater = Updater(self)
@@ -580,6 +665,7 @@ class App:
         root.bind("<Map>", self._on_map, add="+")
         self.log("ツールを起動しました。 (v%s)%s" % (
             APP_VERSION, "  ※スタートアップ起動（ウィンドウ非表示）" if autostart else ""))
+        self._report_update_failure()
         try:
             msg = migrate_startup_registration()
             if msg:
@@ -597,6 +683,23 @@ class App:
             return self.root.state() == "withdrawn"
         except tk.TclError:
             return False
+
+    def _report_update_failure(self):
+        """前回の更新で exe を置き換えられなかった（旧版のまま再起動した）ことをログに出す。
+        旧版のまま監視は続いているので画面は出さない（次回起動時に更新を再試行する）。"""
+        path = os.path.join(BASE_DIR, "update_error.log")
+        if not os.path.isfile(path):
+            return
+        self.log("⚠ 前回の更新を適用できませんでした（今の版のまま動いています）。"
+                 "次回の起動時にもう一度更新します。")
+        try:
+            os.replace(path, os.path.join(BASE_DIR, "update_error_reported.log"))
+        except OSError:
+            pass
+
+    def is_idle(self):
+        """TXT の処理中でないか（自動更新の適用はこの間待つ）。"""
+        return not self._scan_lock.locked()
 
     def show_window(self):
         self.root.deiconify()
@@ -688,7 +791,8 @@ class App:
                 else:
                     self._changelog_window(text, title)
             self.cfg["last_seen_version"] = APP_VERSION
-            self.persist()
+            # 記録できないと、次の手動起動も「更新直後」と判定して隠してしまう（main で使う）
+            self._seen_version_saved = self.persist()
 
     def _changelog_window(self, text, title):
         win = tk.Toplevel(self.root)
@@ -741,6 +845,7 @@ class App:
         if not ok:
             # 元の config.json は無傷。処理済み記録はメモリに残り、次回の保存で書かれる
             self.log("⚠ 設定の保存に失敗しました（次回の保存で再試行します）。")
+        return ok
 
     # 処理 (ファイル名で処理済み判定 → 再起動・監視再開後も再処理しない)
     def process_file(self, path):
@@ -766,6 +871,11 @@ class App:
         return True
 
     def scan_once(self, force=False):
+        # 処理中は自動更新の適用を待たせる（監視スレッドと［今すぐ全処理］も直列にする）
+        with self._scan_lock:
+            self._scan_once(force)
+
+    def _scan_once(self, force=False):
         wdir = self.var_watch.get()
         if not wdir or not os.path.isdir(wdir):
             if force:
@@ -876,8 +986,22 @@ class App:
             pass
 
 
+def start_hidden(autostart, relaunch, last_seen_version):
+    """(ウィンドウを出さずに起動するか, 更新直後の初回起動か)。
+    ・--autostart: 非表示（従来どおり）
+    ・--relaunch（v1.2.0 以降の更新後）: 旧版が付けた --autostart に従う
+      （画面を開いて更新したなら表示のまま）
+    ・引数なし: 更新直後の初回起動なら非表示。v1.1.0 以前の更新処理は引数なしで起動する。
+      設定の last_seen_version（v1.0.0 から起動のたびに記録）が今の版と違えば更新直後。
+      記録が無い（新規インストール）は表示。"""
+    after_update = update_launch.launched_after_update(
+        last_seen_version, APP_VERSION, has_settings=False)
+    return bool(autostart or (after_update and not relaunch)), after_update
+
+
 def main():
     autostart = AUTOSTART_ARG in sys.argv[1:]
+    relaunch = False
     taken_over = 0
     if instance_guard is not None:
         relaunch, old_target = instance_guard.parse_relaunch(sys.argv[1:])
@@ -898,10 +1022,19 @@ def main():
                     "NSIPS 転記ツールは既に起動しています。\n"
                     "アプリランチャーのパネルをクリックすると画面を表示できます。")
             return
+    # 更新直後の初回起動は、引数なし（旧版の更新処理）でもウィンドウを出さない
+    hidden, after_update = start_hidden(
+        autostart, relaunch, load_config().get("last_seen_version", ""))
     root = tk.Tk()
-    if autostart:
+    if hidden:
         root.withdraw()     # スタートアップ起動: ウィンドウを出さずに監視だけ始める
-    app = App(root, autostart=autostart)
+    app = App(root, autostart=hidden)
+    if after_update and hidden and not autostart:
+        if app._seen_version_saved:
+            app.log("更新後の起動のため、画面を出さずに起動しました（v%s）" % APP_VERSION)
+        else:
+            # 今回の版を記録できない → 次の手動起動も隠してしまうので、今回は表示する
+            app.show_window()
     if taken_over:
         app.log("更新前のプロセスが終了しなかったため停止して引き継ぎました（%d 件）" % taken_over)
     root.mainloop()
